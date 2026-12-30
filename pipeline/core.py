@@ -1,8 +1,9 @@
 import csv
 import json
+import re
 import shutil
 from collections import defaultdict
-from datetime import date, datetime, time, timedelta, timezone
+from datetime import date, datetime, time, timezone
 from pathlib import Path
 from typing import Any
 from uuid import uuid4
@@ -27,11 +28,29 @@ GOLD_COLUMNS = (
 )
 
 
+CLOCK_PATTERN = re.compile(r"([01][0-9]|2[0-3]):[0-5][0-9]")
+DATE_PATTERN = re.compile(r"[0-9]{4}-[0-9]{2}-[0-9]{2}")
+
+
 def _parse_clock(value: str, column: str) -> time:
-    try:
-        return time.fromisoformat(value)
-    except ValueError as exc:
-        raise ValueError(f"invalid {column}: expected HH:MM") from exc
+    if not CLOCK_PATTERN.fullmatch(value):
+        raise ValueError(f"invalid {column}: expected HH:MM")
+    return time.fromisoformat(value)
+
+
+def _check_date(value: str) -> None:
+    if not DATE_PATTERN.fullmatch(value):
+        raise ValueError("invalid service_date: expected YYYY-MM-DD")
+    date.fromisoformat(value)
+
+
+def _arrival_delay(scheduled: time, actual: time) -> int:
+    """Minutes late (negative if early), taking the nearest day across midnight.
+
+    Valid while the true difference is within -12h to +12h.
+    """
+    difference = (actual.hour * 60 + actual.minute) - (scheduled.hour * 60 + scheduled.minute)
+    return (difference + 720) % 1440 - 720
 
 
 def transform(input_path: Path, output_path: Path) -> dict[str, Any]:
@@ -63,22 +82,16 @@ def transform(input_path: Path, output_path: Path) -> dict[str, Any]:
                     raise ValueError("required value is empty")
                 if row["trip_id"] in seen_ids:
                     raise ValueError("duplicate trip_id")
-                date.fromisoformat(row["service_date"])
-                scheduled_departure = _parse_clock(row["scheduled_departure"], "scheduled_departure")
-                actual_departure = _parse_clock(row["actual_departure"], "actual_departure")
+                _check_date(row["service_date"])
+                _parse_clock(row["scheduled_departure"], "scheduled_departure")
+                _parse_clock(row["actual_departure"], "actual_departure")
                 scheduled_arrival = _parse_clock(row["scheduled_arrival"], "scheduled_arrival")
                 actual_arrival = _parse_clock(row["actual_arrival"], "actual_arrival")
                 passenger_count = int(row["passenger_count"])
                 if passenger_count < 0:
                     raise ValueError("passenger_count must be zero or greater")
 
-                scheduled_arrival_offset = scheduled_arrival.hour * 60 + scheduled_arrival.minute
-                actual_arrival_offset = actual_arrival.hour * 60 + actual_arrival.minute
-                if scheduled_arrival < scheduled_departure:
-                    scheduled_arrival_offset += 24 * 60
-                if actual_arrival < actual_departure:
-                    actual_arrival_offset += 24 * 60
-                delay = actual_arrival_offset - scheduled_arrival_offset
+                delay = _arrival_delay(scheduled_arrival, actual_arrival)
                 accepted.append(
                     {
                         **row,

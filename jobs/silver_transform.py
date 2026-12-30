@@ -20,69 +20,73 @@ def transform(source: DataFrame) -> tuple[DataFrame, DataFrame]:
     if missing:
         raise ValueError(f"source is missing required columns: {', '.join(sorted(missing))}")
 
-    normalized = source.select(
-        F.trim("trip_id").alias("trip_id"),
-        F.to_date("service_date").alias("service_date"),
-        F.trim("route_id").alias("route_id"),
-        F.to_timestamp(
-            F.concat(F.lit("1970-01-01 "), F.trim("scheduled_departure")),
-            "yyyy-MM-dd HH:mm",
-        ).alias("scheduled_departure"),
-        F.to_timestamp(
-            F.concat(F.lit("1970-01-01 "), F.trim("actual_departure")),
-            "yyyy-MM-dd HH:mm",
-        ).alias("actual_departure"),
-        F.to_timestamp(
-            F.concat(F.lit("1970-01-01 "), F.trim("scheduled_arrival")),
-            "yyyy-MM-dd HH:mm",
-        ).alias("scheduled_arrival"),
-        F.to_timestamp(
-            F.concat(F.lit("1970-01-01 "), F.trim("actual_arrival")),
-            "yyyy-MM-dd HH:mm",
-        ).alias("actual_arrival"),
-        F.col("passenger_count").cast("integer").alias("passenger_count"),
-        F.monotonically_increasing_id().alias("_source_row_id"),
+    columns = sorted(required)
+    # Keep the original strings so quarantined rows show exactly what arrived.
+    raw = source.select(*[F.col(name).cast("string").alias(name) for name in columns]).withColumn(
+        "_source_row_id", F.monotonically_increasing_id()
     )
-    duplicate_window = Window.partitionBy("trip_id").orderBy("_source_row_id")
-    normalized = normalized.withColumn("_duplicate_rank", F.row_number().over(duplicate_window))
 
-    invalid = (
-        F.col("trip_id").isNull()
-        | (F.col("trip_id") == "")
-        | F.col("service_date").isNull()
-        | F.col("route_id").isNull()
-        | (F.col("route_id") == "")
-        | F.col("scheduled_departure").isNull()
-        | F.col("actual_departure").isNull()
-        | F.col("scheduled_arrival").isNull()
-        | F.col("actual_arrival").isNull()
-        | F.col("passenger_count").isNull()
-        | (F.col("passenger_count") < 0)
-        | (F.col("_duplicate_rank") > 1)
+    # try_cast returns NULL for bad input; a plain cast raises when ANSI mode is on.
+    def clock_minutes(name: str) -> str:
+        value = f"trim({name})"
+        return (
+            f"CASE WHEN {value} RLIKE '^([01][0-9]|2[0-3]):[0-5][0-9]$' "
+            f"THEN CAST(substr({value}, 1, 2) AS INT) * 60 + CAST(substr({value}, 4, 2) AS INT) END"
+        )
+
+    parsed = raw.select(
+        "*",
+        F.expr(
+            "CASE WHEN trim(service_date) RLIKE '^[0-9]{4}-[0-9]{2}-[0-9]{2}$' "
+            "THEN try_cast(trim(service_date) AS DATE) END"
+        ).alias("_service_date"),
+        F.expr("try_cast(trim(passenger_count) AS INT)").alias("_passenger_count"),
+        *[
+            F.expr(clock_minutes(name)).alias(f"_{name}")
+            for name in columns
+            if name.startswith(("scheduled_", "actual_"))
+        ],
     )
-    rejected = normalized.filter(invalid).withColumn(
-        "rejection_reason",
-        F.when(F.col("_duplicate_rank") > 1, "duplicate trip_id").otherwise(
-            "required value invalid or missing"
-        ),
+
+    is_valid = (
+        (F.coalesce(F.trim("trip_id"), F.lit("")) != "")
+        & (F.coalesce(F.trim("route_id"), F.lit("")) != "")
+        & F.col("_service_date").isNotNull()
+        & F.col("_scheduled_departure").isNotNull()
+        & F.col("_actual_departure").isNotNull()
+        & F.col("_scheduled_arrival").isNotNull()
+        & F.col("_actual_arrival").isNotNull()
+        & F.coalesce(F.col("_passenger_count") >= 0, F.lit(False))
     )
-    valid = normalized.filter(~invalid).drop("_source_row_id", "_duplicate_rank")
-    scheduled_arrival_offset = (
-        F.hour("scheduled_arrival") * 60
-        + F.minute("scheduled_arrival")
-        + F.when(F.col("scheduled_arrival") < F.col("scheduled_departure"), 1440).otherwise(0)
+    # Rank only among valid rows, so an invalid row never hides a later valid one.
+    duplicate_window = Window.partitionBy(F.trim("trip_id"), "_is_valid").orderBy("_source_row_id")
+    ranked = parsed.withColumn("_is_valid", is_valid).withColumn(
+        "_duplicate_rank", F.row_number().over(duplicate_window)
     )
-    actual_arrival_offset = (
-        F.hour("actual_arrival") * 60
-        + F.minute("actual_arrival")
-        + F.when(F.col("actual_arrival") < F.col("actual_departure"), 1440).otherwise(0)
+    accepted = F.col("_is_valid") & (F.col("_duplicate_rank") == 1)
+
+    rejected = ranked.filter(~accepted).select(
+        *columns,
+        F.when(F.col("_is_valid"), "duplicate trip_id")
+        .otherwise("required value invalid or missing")
+        .alias("rejection_reason"),
     )
-    delay = actual_arrival_offset - scheduled_arrival_offset
-    valid = valid.withColumn("arrival_delay_minutes", delay.cast("integer")).withColumn(
-        "on_time", F.col("arrival_delay_minutes") <= 5
+
+    # Nearest-day difference, valid for true delays within -12h to +12h.
+    delay = F.pmod(F.col("_actual_arrival") - F.col("_scheduled_arrival") + 720, F.lit(1440)) - 720
+    valid = ranked.filter(accepted).select(
+        F.trim("trip_id").alias("trip_id"),
+        F.col("_service_date").alias("service_date"),
+        F.trim("route_id").alias("route_id"),
+        *[
+            F.trim(name).alias(name)
+            for name in ("scheduled_departure", "actual_departure", "scheduled_arrival", "actual_arrival")
+        ],
+        F.col("_passenger_count").alias("passenger_count"),
+        delay.cast("integer").alias("arrival_delay_minutes"),
+        (delay <= 5).alias("on_time"),
     )
     return valid, rejected
-
 
 if __name__ == "__main__":
     spark = SparkSession.builder.appName("trip-silver-transform").getOrCreate()
