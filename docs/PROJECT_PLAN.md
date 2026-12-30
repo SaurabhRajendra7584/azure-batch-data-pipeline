@@ -24,7 +24,7 @@ Demonstrate a dependable, observable batch data pipeline for public or operation
 1. Validate required columns and types at the ingestion boundary.
 2. Reject duplicate trip IDs and invalid dates, times, or negative passenger counts.
 3. Preserve source evidence and explain each rejected row.
-4. Treat arrival times earlier than departure as next-day arrivals.
+4. Compute arrival delay as the nearest-day difference, so midnight crossings work (true delay assumed within 12 hours).
 5. Define on-time as arrival delay <= 5 minutes; calculate delay from schedule.
 6. Make each batch replayable and idempotent by source/run key.
 7. Record counts and run metadata; alert on failed runs, unusual rejection rate, or stale data.
